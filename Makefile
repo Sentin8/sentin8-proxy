@@ -7,7 +7,7 @@
 #
 # Self-contained dev controls for THIS service. Sources the root .env for
 # fleet env, guarantees the dev infra, and uses an ABSOLUTE
-# SENTIN8_CAPTAIN_BINARY_PREFIX (cwd-independent — RS §4.5.1-1).
+# (BINPATH-1) binary paths are enrollment-recorded (captain:binary:{type}).
 SHELL := /bin/bash
 CARGO ?= cargo
 
@@ -173,7 +173,6 @@ start: ## Start THIS service: infra + trimmed boot if captain is down; idempoten
 	@if [ -z "$(CLI_BIN)" ] && [ ! -f "$(CLI_DIR)/Cargo.toml" ]; then \
 		echo "ERROR: sentin8-cli not found — clone the platform group or install it" >&2; exit 1; fi
 	@$(call ingress_port_check)
-	@export SENTIN8_CAPTAIN_BINARY_PREFIX="$(PREFIX)"; \
 	export SENTIN8_PG_POOL_MAX=$${SENTIN8_PG_POOL_MAX:-8}; \
 	set -a; . $(ROOT_ENV); set +a; \
 	$(call run_dir_fix); \
