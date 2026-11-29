@@ -178,7 +178,7 @@ pub async fn serve(config: ProxConfig) -> anyhow::Result<()> {
                 .put(sentin8::shield::admin::put_attribute::<handlers::AppState>)
                 .delete(sentin8::shield::admin::delete_attribute::<handlers::AppState>),
         )
-        // ── Policy Studio - RFW renderer aliases ──
+        // ── Policy Studio - SDUI renderer aliases ──
         .route(
             "/v1/admin/policy-sets",
             post(sentin8::shield::admin::create_policy_set::<handlers::AppState>),
