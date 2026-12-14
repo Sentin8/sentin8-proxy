@@ -389,10 +389,10 @@ async fn build_l7_state(
     // registered-thumbprint/DN comparison). Default posture: no client cert
     // requested.
     let tls_acceptor = match config.mtls_client_auth {
-        crate::config::MtlsClientAuth::SelfSigned => ProxyTlsAcceptor::new_allow_self_signed(
-            cert_resolver,
-        )
-        .expect("proxy: failed to create mTLS (self-signed) TLS acceptor"),
+        crate::config::MtlsClientAuth::SelfSigned => {
+            ProxyTlsAcceptor::new_allow_self_signed(cert_resolver)
+                .expect("proxy: failed to create mTLS (self-signed) TLS acceptor")
+        }
         crate::config::MtlsClientAuth::Off => {
             ProxyTlsAcceptor::new(cert_resolver).expect("proxy: failed to create TLS acceptor")
         }
@@ -463,8 +463,10 @@ async fn handle_l4_passthrough(
     let mapping = match mapping_cache.get(&sni_hostname) {
         Some(m) => m,
         None => {
-            // Deduce from domain pattern using the resolver (org/env/app tables).
-            match resolver.resolve(&sni_hostname) {
+            // Resolve the hostname to the backend that must serve it: an
+            // installed app instance claims its address ahead of any service
+            // label (DESIGN §8 invariant 11), then the local rules.
+            match resolver.resolve_for_routing(&sni_hostname).await {
                 Some(m) => {
                     tracing::info!(%client_addr, sni = %sni_hostname, service = %m.service, "domain resolver: deduced mapping");
                     Arc::new(m)

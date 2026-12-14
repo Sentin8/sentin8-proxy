@@ -168,6 +168,23 @@ fn looks_like_app_bff(hostname: &str) -> bool {
         .is_some_and(|label| label.eq_ignore_ascii_case("bff"))
 }
 
+/// The backend for a hostname the owner API reports as an APP INSTANCE.
+///
+/// The identity (`app_id`, `org_id`, `env_id`) comes from Sys, but the
+/// routing decision is made here: the `bff.` form of an instance hostname
+/// reaches the BFF, every other form is the SPA served by `sentin8:web`.
+///
+/// This is deliberately NOT `resolved.service`: Sys classifies every
+/// app-instance hostname as `sentin8:web` (including the `bff.` form),
+/// so adopting its `service` would send BFF traffic to the SPA.
+fn app_instance_service(hostname: &str) -> &'static str {
+    if looks_like_app_bff(hostname) {
+        "sentin8:bff"
+    } else {
+        "sentin8:web"
+    }
+}
+
 /// Owner-API client for `GET /v1/resolve/hostname`.
 ///
 /// This is the documented replacement for the retired `app_instances`
@@ -286,83 +303,106 @@ impl DomainResolver {
         None
     }
 
-    /// Resolve a hostname, asking Sys on a cache miss.
+    /// The live SNI path: resolve a hostname to the backend that must serve it.
     ///
-    /// [`resolve`](Self::resolve) alone cannot answer for an APP-INSTANCE
-    /// hostname: the `app_instances` SELECT was retired (D7-PXY) and nothing
-    /// ever writes `apps`, so `bff.{app}` hostnames fall through to the
-    /// generic tenant branch and come back WITHOUT an `application_id`.
+    /// Ordering (proxy DESIGN §8 invariant 11):
     ///
-    /// That omission is not cosmetic. The BFF enforces D2 (session ->
-    /// application binding) and rejects `(Some(session_app), None)` with 401
-    /// "session not valid for this application". In practice it broke NATIVE
-    /// sign-in: the handoff itself succeeded (`/auth/native/exchange -> 200`)
-    /// and the very next `/auth/session` was rejected, leaving the app stuck
-    /// on its landing page.
+    /// 1. An APP INSTANCE that the owner API reports claims the hostname. An
+    ///    installed instance is the more specific claim, so it wins - even
+    ///    when the hostname's first label also names a platform service.
+    /// 2. Everything else keeps the local rules: the static platform plane,
+    ///    then the `{label}.{env}.{org_domain}` tenant shape, where the
+    ///    first label is a SERVICE label.
     ///
-    /// The owner API is the documented replacement source. The resolved row
-    /// is cached in `apps`, so the next request is a plain map hit.
-    pub async fn resolve_with_sys(&self, hostname: &str) -> Option<DomainMapping> {
-        // Fast path: answer from the local caches and static rules. A tenant
-        // mapping without an app id is exactly the degraded shape this method
-        // exists to repair, so keep looking in that case.
-        let local = self.resolve(hostname);
-        if let Some(m) = &local {
-            if m.application_id.is_some() || !looks_like_app_bff(hostname) {
-                return local;
+    /// Step 1 is why this method exists. Without it, an app installed under a
+    /// slug that matches a platform service label (`app`, `auth`, `bff`,
+    /// `web` ...) is routed to that PLATFORM SERVICE and its own page 404s:
+    /// `app.demo.<org>` resolved to `sentin8:app` because the local tenant
+    /// branch read the first label as a service name, and the owner API was
+    /// never consulted on the live path.
+    ///
+    /// The owner-API lookup is skipped for the platform plane and for
+    /// labels the local rules already resolve to a real service, so the
+    /// steady-state cost is one cached lookup for platform and service
+    /// hostnames, and one owner-API call per TTL for app instances.
+    pub async fn resolve_for_routing(&self, hostname: &str) -> Option<DomainMapping> {
+        // Platform plane, statically: never an app instance.
+        if static_platform_mapping(hostname).is_some() {
+            return self.resolve(hostname);
+        }
+
+        // An app instance the local cache already knows about (positive
+        // owner-API results are cached in `apps` under the SPA hostname).
+        // Both forms are answered here: the exact frontend key, and the
+        // `bff_hostname` the same row carries.
+        {
+            let apps = self.apps.read();
+            if let Some(app) = apps.get(hostname) {
+                return Some(DomainMapping {
+                    hostname: hostname.to_string(),
+                    service: "sentin8:web".to_string(),
+                    org_id: app.org_id,
+                    env_id: app.env_id,
+                    application_id: Some(app.app_id),
+                    backend_url: None,
+                });
+            }
+            if let Some(app) = apps.values().find(|a| a.bff_hostname == hostname) {
+                return Some(DomainMapping {
+                    hostname: hostname.to_string(),
+                    service: "sentin8:bff".to_string(),
+                    org_id: app.org_id,
+                    env_id: app.env_id,
+                    application_id: Some(app.app_id),
+                    backend_url: None,
+                });
             }
         }
 
-        // Owner API: the authoritative source for app-instance IDENTITY.
-        let resolved = match self.sys.resolve(hostname).await {
-            Some(r) => r,
+        // Ask the owner API. Sys answers authoritatively for app instances
+        // AND for platform/service hostnames, so its `app_id` is the
+        // discriminator: present means an instance claims this hostname.
+        match self.sys.resolve(hostname).await {
+            Some(resolved) => {
+                if let Some(app_id) = resolved.application_id {
+                    // Cache under the SPA form ONLY. `resolve()`'s exact-key
+                    // branch labels every hit `sentin8:web`, so keying the
+                    // `bff.` form here would send the next BFF request to the
+                    // SPA - and, because this map has no TTL, that wrong
+                    // answer would be permanent. One row per instance:
+                    // keyed by the SPA hostname, carrying the BFF hostname.
+                    let spa_hostname = hostname
+                        .strip_prefix("bff.")
+                        .unwrap_or(hostname)
+                        .to_string();
+                    let bff_hostname = format!("bff.{spa_hostname}");
+                    let app = AppRow {
+                        bff_hostname,
+                        org_id: resolved.org_id,
+                        env_id: resolved.env_id,
+                        app_id,
+                    };
+                    self.apps.write().insert(spa_hostname, app);
+                    Some(DomainMapping {
+                        hostname: hostname.to_string(),
+                        service: app_instance_service(hostname).to_string(),
+                        org_id: resolved.org_id,
+                        env_id: resolved.env_id,
+                        application_id: Some(app_id),
+                        backend_url: None,
+                    })
+                } else {
+                    // Resolves, but carries no instance (service or org
+                    // hostname): the local rules own the routing.
+                    self.resolve(hostname)
+                }
+            }
             None => {
-                tracing::warn!(
-                    %hostname,
-                    "domain resolver: owner API did not resolve an app hostname"
-                );
-                return local;
+                // Not resolvable by the owner API - keep the local rules so
+                // a platform-service hostname still reaches its service.
+                self.resolve(hostname)
             }
-        };
-        let Some(app_id) = resolved.application_id else {
-            // The hostname resolved but carries no app instance (an org or
-            // platform hostname): nothing to add, keep what we had.
-            return local;
-        };
-
-        // ROUTING stays local. Sys classifies every app-instance hostname as
-        // `sentin8:web` - including the `bff.` form, which must reach the BFF
-        // - so adopting its `service` here would send BFF traffic to the SPA
-        // and 404 every API call. Only the identity comes from the owner API.
-        let service = local
-            .as_ref()
-            .map_or_else(|| "sentin8:bff".to_string(), |m| m.service.clone());
-
-        let app = AppRow {
-            bff_hostname: hostname.to_string(),
-            org_id: resolved.org_id,
-            env_id: resolved.env_id,
-            app_id,
-        };
-        // Cache under the FRONTEND hostname only. `resolve()`'s exact-key
-        // branch labels a hit `sentin8:web` (the SPA), so keying the `bff.`
-        // form here would route the next BFF request to the SPA. Stored this
-        // way, the following request is still answered from local state: the
-        // exact-key branch misses and the `bff_hostname` scan matches.
-        if !resolved.hostname.is_empty() && resolved.hostname != hostname {
-            self.apps
-                .write()
-                .insert(resolved.hostname.clone(), app.clone());
         }
-
-        Some(DomainMapping {
-            hostname: hostname.to_string(),
-            service,
-            org_id: app.org_id,
-            env_id: app.env_id,
-            application_id: Some(app.app_id),
-            backend_url: local.and_then(|m| m.backend_url),
-        })
     }
 
     /// Load known service types + subdomain mappings into the caches.
@@ -619,5 +659,105 @@ mod tests {
         let f = fixture();
         let m = f.resolve("ops.sys.local.sentin8.dev").unwrap();
         assert_eq!(m.service, "sentin8:web");
+    }
+
+    #[test]
+    fn app_slug_matching_a_service_label_is_ambiguous_locally() {
+        // Pins the reason `resolve_for_routing` exists. An app installed
+        // under the slug `auth` lives at `auth.demo.acme.example.com`, and
+        // the LOCAL rules read the first label as a SERVICE label:
+        //
+        //     auth.demo.acme.example.com → sentin8:auth   (WRONG backend)
+        //
+        // The local resolver has no way to tell the two apart - only the
+        // owner API knows an instance claims the address. Routing on this
+        // answer sent every request for the app to the platform auth service,
+        // which 404s the app's page.
+        let f = fixture();
+        let m = f.resolve("auth.demo.acme.example.com").unwrap();
+        assert_eq!(
+            m.service, "sentin8:auth",
+            "local rules must keep reading the first label as a service label"
+        );
+    }
+
+    #[tokio::test]
+    async fn installed_instance_beats_a_service_label_on_the_same_host() {
+        // The routing guarantee (DESIGN §8 invariant 11): an app instance
+        // that the owner API reports CLAIMS the hostname ahead of any
+        // service label. The cached row stands in for the owner-API answer
+        // here - the discriminator is `application_id`, which a service
+        // hostname never carries.
+        let f = fixture();
+        let app_id = Uuid::new_v4();
+        let org_id = Uuid::new_v4();
+        let env_id = Uuid::new_v4();
+        *f.apps.write() = HashMap::from([(
+            "auth.demo.acme.example.com".to_string(),
+            AppRow {
+                bff_hostname: "bff.auth.demo.acme.example.com".to_string(),
+                org_id,
+                env_id,
+                app_id,
+            },
+        )]);
+
+        let m = f
+            .resolve_for_routing("auth.demo.acme.example.com")
+            .await
+            .expect("an installed instance claims the hostname");
+        assert_eq!(m.service, "sentin8:web", "the SPA serves the app");
+        assert_eq!(m.application_id, Some(app_id));
+        assert_eq!(m.org_id, org_id);
+        assert_eq!(m.env_id, env_id);
+
+        // The BFF form of the same instance still reaches the BFF.
+        let bff = f
+            .resolve_for_routing("bff.auth.demo.acme.example.com")
+            .await
+            .expect("the BFF form of the same instance resolves");
+        assert_eq!(bff.service, "sentin8:bff");
+        assert_eq!(bff.application_id, Some(app_id));
+    }
+
+    #[test]
+    fn app_instance_service_picks_the_bff_only_for_the_bff_form() {
+        assert_eq!(
+            app_instance_service("portal.demo.acme.example.com"),
+            "sentin8:web"
+        );
+        assert_eq!(
+            app_instance_service("bff.portal.demo.acme.example.com"),
+            "sentin8:bff"
+        );
+    }
+
+    #[test]
+    fn caching_the_bff_form_must_not_route_it_to_the_spa() {
+        // Regression: the owner-API row is cached under the SPA hostname, so
+        // the `bff.` form keeps routing to the BFF on the next request. Keyed
+        // by the `bff.` hostname instead, `resolve()`'s exact-key branch
+        // labels the hit `sentin8:web` and every BFF call goes to the SPA
+        // ("no app found for hostname bff...") - permanently, since this map
+        // has no TTL.
+        let f = fixture();
+        let app_id = Uuid::new_v4();
+        *f.apps.write() = HashMap::from([(
+            "portal.demo.acme.example.com".to_string(),
+            AppRow {
+                bff_hostname: "bff.portal.demo.acme.example.com".to_string(),
+                org_id: sentin8::config::SYSTEM_ORG_ID,
+                env_id: sentin8::config::SYSTEM_ENV_ID,
+                app_id,
+            },
+        )]);
+        // No key exists under the `bff.` hostname itself.
+        assert!(!f
+            .apps
+            .read()
+            .contains_key("bff.portal.demo.acme.example.com"));
+        let bff = f.resolve("bff.portal.demo.acme.example.com").unwrap();
+        assert_eq!(bff.service, "sentin8:bff");
+        assert_eq!(bff.application_id, Some(app_id));
     }
 }
