@@ -470,11 +470,11 @@ pub async fn handle_l7_connection(
         ForwardOutcome::Done { status, .. } => status,
         ForwardOutcome::Stale(stale_err) => {
             tracing::debug!(
-                %client_addr,
-                %host,
-                error = %stale_err,
- "proxy L7: upstream transport error - retrying once on a fresh connection "
-            );
+                           %client_addr,
+                           %host,
+                           error = %stale_err,
+            "proxy L7: upstream transport error - retrying once on a fresh connection "
+                       );
             state.metrics.record_upstream_stale_retry();
             match upstream_tls::connect(&backend_addr, &host, &upstream_config).await {
                 Ok(retry_upstream) => {

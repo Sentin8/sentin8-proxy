@@ -111,8 +111,9 @@ mod tests {
 
     #[test]
     fn generate_bootstrap_cert_roundtrip() {
-        let cert = generate_bootstrap_cert("proxy.ops.sys.local.sentin8.dev", Some("127.0.0.1"), 86400)
-            .unwrap();
+        let cert =
+            generate_bootstrap_cert("proxy.ops.sys.local.sentin8.dev", Some("127.0.0.1"), 86400)
+                .unwrap();
         assert_eq!(cert.hostname, "proxy.ops.sys.local.sentin8.dev");
         assert!(!cert.cert_pem.is_empty());
         assert!(!cert.key_pem.is_empty());

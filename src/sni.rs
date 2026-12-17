@@ -301,7 +301,8 @@ mod tests {
     fn sni_truncated_body_returns_none() {
         // Record cut before the ClientHello body finishes: unparseable, but
         // the parser bails with Ok(None) rather than an error.
-        let full = client_hello_record(&[(0x0000, sni_extension(&["auth.ops.sys.local.sentin8.dev"]))]);
+        let full =
+            client_hello_record(&[(0x0000, sni_extension(&["auth.ops.sys.local.sentin8.dev"]))]);
         assert_eq!(parse_sni_from_record(&full[..40]).unwrap(), None);
     }
 
@@ -309,7 +310,8 @@ mod tests {
     fn sni_truncated_host_name_returns_none() {
         // Record cut 17 bytes short - inside the host_name bytes: the length
         // field promises more than the buffer holds → Ok(None).
-        let full = client_hello_record(&[(0x0000, sni_extension(&["auth.ops.sys.local.sentin8.dev"]))]);
+        let full =
+            client_hello_record(&[(0x0000, sni_extension(&["auth.ops.sys.local.sentin8.dev"]))]);
         assert_eq!(
             parse_sni_from_record(&full[..full.len() - 17]).unwrap(),
             None

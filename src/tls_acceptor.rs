@@ -57,9 +57,7 @@ impl ProxyTlsAcceptor {
     /// cert authenticates nothing. The posture only enables self-signed
     /// client handshakes (the conformance rig's `self_signed_tls_client_auth`
     /// variants) while clients presenting no certificate still connect.
-    pub fn new_allow_self_signed(
-        cert_resolver: Arc<WildcardCertResolver>,
-    ) -> Result<Self, String> {
+    pub fn new_allow_self_signed(cert_resolver: Arc<WildcardCertResolver>) -> Result<Self, String> {
         use rustls::server::danger::ClientCertVerifier;
 
         #[derive(Debug)]

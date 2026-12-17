@@ -84,9 +84,8 @@ async fn allow_self_signed_accepts_self_signed_client() {
     let versions = sentin8::tls::crypto::sentin8_tls_versions();
     let mut roots = rustls::RootCertStore::empty();
     // A resolver with a self-signed SERVER cert for the test session.
-    let mut server_params = rcgen::CertificateParams::new(vec!["localhost".into()]).expect(
-        "params",
-    );
+    let mut server_params =
+        rcgen::CertificateParams::new(vec!["localhost".into()]).expect("params");
     server_params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "probe-server");
@@ -125,7 +124,9 @@ async fn allow_self_signed_accepts_self_signed_client() {
 
     let client_tls = tokio_rustls::TlsConnector::from(Arc::new(client_config));
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
 
     let server = tokio::spawn(async move {
@@ -149,7 +150,6 @@ async fn allow_self_signed_accepts_self_signed_client() {
     assert_eq!(buf, b"ping");
     server.await.expect("server task");
 }
-
 
 /// A client verifier that trusts exactly the test server cert.
 #[derive(Debug)]
