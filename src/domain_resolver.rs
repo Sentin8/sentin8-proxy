@@ -37,7 +37,7 @@ fn resolve_service_name(
 ) -> String {
     // Check the subdomain map first - this is the authoritative path.
     // e.g. `auth` → `sentin8-auth`, `func` → `sentin8-func`,
-    // `bank8-ledger` → `bank8-ledger`.
+    // `example-ledger` → `example-ledger`.
     if let Some(service_type) = subdomain_map.get(label) {
         return service_type.clone();
     }
@@ -138,11 +138,11 @@ pub struct DomainResolver {
     /// hostname → app instance mapping
     apps: Arc<RwLock<HashMap<String, AppRow>>>,
     /// Known service types from sentin8_vertical_services + platform services.
-    /// e.g. {"sentin8:auth", "sentin8:storage", "bank8:ledger", "openfin8:ca", ...}
+    /// e.g. {"sentin8:auth", "sentin8:storage", "example:ledger", "example:ca", ...}
     known_services: Arc<RwLock<HashSet<String>>>,
     /// Map from subdomain label → full service_type.
     /// e.g. {"auth" → "sentin8:auth", "func" → "sentin8:func",
-    /// "bank8-ledger" → "bank8:ledger"}.
+    /// "example-ledger" → "example:ledger"}.
     /// Built from `sentin8_vertical_services.subdomain` at load time.
     /// Used to resolve the first hostname label to a service without
     /// ad-hoc `sentin8-` prefix prepending.
