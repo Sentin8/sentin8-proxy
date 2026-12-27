@@ -241,7 +241,7 @@ impl DomainResolver {
             return Some(m);
         }
 
-        // One domain per fleet (PXYSUFFIX-1, DESIGN §8 invariant 8): the
+        // One domain per fleet (DESIGN §8 invariant 8): the
         // tenant-shape path must reject a hostname outside the configured
         // `SENTIN8_DOMAIN` root (or a built-in local form) BEFORE any
         // suffix split. Otherwise the fallback would absorb any foreign
@@ -362,7 +362,7 @@ impl DomainResolver {
             return self.resolve(hostname);
         }
 
-        // Ownership gate (SNIGATE-1 + PXYSUFFIX-1, DESIGN §8 invariants 8-9):
+        // Ownership gate (DESIGN §8 invariants 8-9):
         // a name inside the fleet namespace is eligible for the local rules;
         // a custom org domain outside it is eligible ONLY through the Sys
         // owner API. The SNI is client-controlled, so a name the owner API
@@ -448,7 +448,7 @@ impl DomainResolver {
                     // the configured root), so its `service` IS the routing
                     // decision. This is what keeps a CUSTOM org domain
                     // routable: the local suffix split is gated to the
-                    // configured root (PXYSUFFIX-1), and a hand-rolled split
+                    // configured root, and a hand-rolled split
                     // over an owner-API answer would re-open the foreign
                     // suffix path.
                     let service = resolved.service.clone();
@@ -858,7 +858,7 @@ mod tests {
         assert_eq!(bff.application_id, Some(app_id));
     }
 
-    /// PXYSUFFIX-1 (DESIGN §8 invariant 8): the tenant-shape path serves one
+    /// DESIGN §8 invariant 8: the tenant-shape path serves one
     /// domain per fleet. A hostname outside the configured root must be
     /// refused BEFORE the suffix split - otherwise the
     /// `{service}.{env}.{org_domain}` fallback absorbs any foreign suffix,
@@ -910,7 +910,7 @@ mod tests {
         );
     }
 
-    /// SNIGATE-1: the SNI is client-controlled, so a foreign name must not
+    /// DESIGN §8 invariant 9: the SNI is client-controlled, so a foreign name must not
     /// reach the Sys owner API on every connection. `resolve_for_routing`
     /// refuses a foreign name it has already seen miss without re-asking;
     /// the negative cache is bounded and ages out.

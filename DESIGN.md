@@ -81,9 +81,9 @@ can never spoof tenant identity. The L4 path never decrypts anything.
 |---|---|
 | `server.rs` | Dual-mode accept loop (`tokio::select!` + shutdown signal), mgmt router, L7 state build, `connect_with_failover`, connection counter flush. |
 | `sni.rs` | Non-destructive `TcpStream::peek` of the ClientHello (record `0x16`, handshake `0x01`, ext `0x0000`). |
-| `domain_resolver.rs` | Hostname → `DomainMapping`: platform plane static, app instances via the Sys owner API, fleet-domain tenant shape gated by `is_fleet_hostname` (PXYSUFFIX-1); MemBus subscription + 30s safety poll; seed 10×3s. |
+| `domain_resolver.rs` | Hostname → `DomainMapping`: platform plane static, app instances via the Sys owner API, fleet-domain tenant shape gated by `is_fleet_hostname` (invariant 8); MemBus subscription + 30s safety poll; seed 10×3s. |
 | `backend_registry.rs` | Per-service instance lists from `captain:svc:*` (only `status == Active` + `last_health_check < 30s`); `captain:changed` pub/sub + debounce + 30s poll; round-robin with suspect skip (TTL 30s). |
-| `tls_proxy.rs` | L7 bridging: SNI peek + ownership gate before TLS (SNIGATE-1), HTTP parse (64KB header cap), Host/SNI agreement, ACME challenge bypass, policy, header injection, upstream forward, response pipe; `L7ConnectionGauge` in-flight counter (drain signal, §5). |
+| `tls_proxy.rs` | L7 bridging: SNI peek + ownership gate before TLS (invariant 9), HTTP parse (64KB header cap), Host/SNI agreement, ACME challenge bypass, policy, header injection, upstream forward, response pipe; `L7ConnectionGauge` in-flight counter (drain signal, §5). |
 | `tls_acceptor.rs` | Edge TLS acceptor (Graviola PQ provider, platform cert resolver, no client auth). |
 | `header_injector.rs` | Strip client `X-Sentin8-*` (11 headers) → inject `env-id`, `app-id`, `service`, `hostname`, `correlation-id`, `caller-service: proxy`. |
 | `policy_engine.rs` | WAF (SQLi/XSS/path-traversal), per-IP token-bucket rate limit, header-count cap. |
@@ -405,7 +405,7 @@ graph LR
    Shield gates the management API only.
 8. Fail-closed tenant resolution - an unresolvable hostname is rejected,
    never defaulted to a system mapping. **And one domain per fleet
-   (PXYSUFFIX-1): the tenant-shape path rejects a hostname outside the
+   (invariant 8): the tenant-shape path rejects a hostname outside the
    configured `SENTIN8_DOMAIN` root (or a built-in local form) before any
    suffix split.** `is_fleet_hostname` runs immediately after the static
    platform branch, so the `{service}.{env}.{org_domain}` fallback can no
@@ -414,7 +414,7 @@ graph LR
    configured root) and `sentin8-tls` (whose resolver is suffix-exact). A
    custom org domain stays routable through the Sys owner API, whose
    answer carries the service and is used directly rather than re-split.
-9. **Only a fleet hostname mints at the edge (SNIGATE-1).** The L7 handler
+9. **Only a fleet hostname mints at the edge.** The L7 handler
    peeks the SNI before terminating TLS and refuses a name that does not
    resolve to a mapping - no handshake, no cert resolution, no Acme round
    trip - logging the peer address at `info`. The session's mapping is

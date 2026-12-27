@@ -143,7 +143,7 @@ pub async fn handle_l7_connection(
     // cannot leak.
     let _conn_guard = state.connection_gauge.enter();
 
-    // 0b. SNI ownership gate (SNIGATE-1, DESIGN §8 invariant 9). The SNI is
+    // 0b. SNI ownership gate (DESIGN §8 invariant 9). The SNI is
     //     client-controlled and is what the TLS acceptor keys the cert
     //     lookup on, so an unknown name must be refused BEFORE the acceptor
     //     runs: otherwise every external SNI reaching the public :443 could
