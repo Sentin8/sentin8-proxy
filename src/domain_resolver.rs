@@ -149,7 +149,24 @@ pub struct DomainResolver {
     subdomain_map: Arc<RwLock<HashMap<String, String>>>,
     /// Owner-API client used on an app-hostname cache miss.
     sys: Arc<SysHostResolver>,
+    /// Negative cache for owner-API misses: hostname → the instant it was
+    /// answered "not resolvable". The SNI is client-controlled and the
+    /// ownership gate (DESIGN §8 invariant 9) resolves every SNI before the
+    /// handshake, so without a negative cache a scanner spraying unique
+    /// names would send one owner-API call per connection. Entries older
+    /// than `NEGATIVE_TTL` are ignored and pruned on insert, keeping the
+    /// map bounded (the SNI key space is client-controlled).
+    negative: Arc<RwLock<HashMap<String, std::time::Instant>>>,
 }
+
+/// How long an owner-API "not resolvable" answer is trusted (DESIGN §8
+/// invariant 9). Long enough to absorb a spray, short enough that a newly
+/// installed app instance or org domain resolves promptly.
+const NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Maximum negative-cache entries before pruning (bounded: the SNI key
+/// space is client-controlled).
+const NEGATIVE_CAP: usize = 4096;
 
 #[derive(Debug, Clone)]
 struct AppRow {
@@ -208,6 +225,7 @@ impl DomainResolver {
                 sentin8::tls::cache::MappingCache::new(),
                 "sentin8:proxy",
             )),
+            negative: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -221,6 +239,19 @@ impl DomainResolver {
         // captain propagates via `SENTIN8_TLS_PLATFORM_LABELS`.
         if let Some(m) = static_platform_mapping(hostname) {
             return Some(m);
+        }
+
+        // One domain per fleet (PXYSUFFIX-1, DESIGN §8 invariant 8): the
+        // tenant-shape path must reject a hostname outside the configured
+        // `SENTIN8_DOMAIN` root (or a built-in local form) BEFORE any
+        // suffix split. Otherwise the fallback would absorb any foreign
+        // suffix (`{service}.{env}.{org_domain}` with `org_domain` being
+        // whatever the client sent), serving stale or unrelated hostnames.
+        let fleet_domain = sentin8::config::Sentin8Config::from_env()
+            .domain()
+            .to_string();
+        if !sentin8::config::is_fleet_hostname(hostname, &fleet_domain) {
+            return None;
         }
 
         let labels: Vec<&str> = hostname.split('.').collect();
@@ -331,6 +362,25 @@ impl DomainResolver {
             return self.resolve(hostname);
         }
 
+        // Ownership gate (SNIGATE-1 + PXYSUFFIX-1, DESIGN §8 invariants 8-9):
+        // a name inside the fleet namespace is eligible for the local rules;
+        // a custom org domain outside it is eligible ONLY through the Sys
+        // owner API. The SNI is client-controlled, so a name the owner API
+        // already answered "not resolvable" skips the call entirely for the
+        // negative TTL (see `negative`).
+        let fleet_domain = sentin8::config::Sentin8Config::from_env()
+            .domain()
+            .to_string();
+        let in_fleet = sentin8::config::is_fleet_hostname(hostname, &fleet_domain);
+        if self.negative_recent(hostname) {
+            // A cached miss: the local rules are the only answer left.
+            return if in_fleet {
+                self.resolve(hostname)
+            } else {
+                None
+            };
+        }
+
         // An app instance the local cache already knows about (positive
         // owner-API results are cached in `apps` under the SPA hostname).
         // Both forms are answered here: the exact frontend key, and the
@@ -392,17 +442,64 @@ impl DomainResolver {
                         backend_url: None,
                     })
                 } else {
-                    // Resolves, but carries no instance (service or org
-                    // hostname): the local rules own the routing.
-                    self.resolve(hostname)
+                    // Resolves, but carries no instance: a service or org
+                    // hostname. Sys is the owner API - it only answers for a
+                    // name the fleet actually has (an org domain suffix or
+                    // the configured root), so its `service` IS the routing
+                    // decision. This is what keeps a CUSTOM org domain
+                    // routable: the local suffix split is gated to the
+                    // configured root (PXYSUFFIX-1), and a hand-rolled split
+                    // over an owner-API answer would re-open the foreign
+                    // suffix path.
+                    let service = resolved.service.clone();
+                    tracing::debug!(
+                        hostname,
+                        service = %service,
+                        "domain resolver: owner API resolved a non-instance hostname"
+                    );
+                    self.resolve(hostname).or(Some(DomainMapping {
+                        hostname: hostname.to_string(),
+                        service,
+                        org_id: resolved.org_id,
+                        env_id: resolved.env_id,
+                        application_id: None,
+                        backend_url: None,
+                    }))
                 }
             }
             None => {
-                // Not resolvable by the owner API - keep the local rules so
-                // a platform-service hostname still reaches its service.
-                self.resolve(hostname)
+                // Not resolvable by the owner API. Record the miss so a
+                // spray of unique names does not repeat the call (the SNI
+                // is client-controlled), then keep the local rules so a
+                // platform-service hostname still reaches its service.
+                self.note_negative(hostname);
+                if in_fleet {
+                    self.resolve(hostname)
+                } else {
+                    None
+                }
             }
         }
+    }
+
+    /// Whether `hostname` was recently answered "not resolvable" by the
+    /// owner API (within [`NEGATIVE_TTL`]).
+    fn negative_recent(&self, hostname: &str) -> bool {
+        let guard = self.negative.read();
+        guard
+            .get(hostname)
+            .is_some_and(|at| at.elapsed() < NEGATIVE_TTL)
+    }
+
+    /// Record an owner-API miss for `hostname`, pruning aged entries so the
+    /// map stays bounded (the SNI key space is client-controlled).
+    fn note_negative(&self, hostname: &str) {
+        let mut guard = self.negative.write();
+        guard.retain(|_, at| at.elapsed() < NEGATIVE_TTL);
+        if guard.len() >= NEGATIVE_CAP {
+            guard.clear();
+        }
+        guard.insert(hostname.to_string(), std::time::Instant::now());
     }
 
     /// Load known service types + subdomain mappings into the caches.
@@ -565,30 +662,30 @@ mod tests {
 
     #[test]
     fn tenant_host_shape_resolves_service_label() {
-        // ledger.prod.acme.example.com - tenant shape: the service label
+        // ledger.prod.local.sentin8.dev - tenant shape: the service label
         // resolves via the subdomain map; org/env ids carry the system
         // placeholders (L4 path routes on `service` only).
         let f = fixture();
-        let m = f.resolve("ledger.prod.acme.example.com").unwrap();
+        let m = f.resolve("ledger.prod.local.sentin8.dev").unwrap();
         assert_eq!(m.service, "bank8:ledger");
     }
 
     #[test]
     fn tenant_host_bff_label_prefers_bff_domain() {
-        // bff-portal.prod.acme.example.com - hostname matching the app's
+        // bff-portal.prod.local.sentin8.dev - hostname matching the app's
         // BFF hostname resolves to the BFF service.
         let f = fixture();
         let app_id = Uuid::new_v4();
         *f.apps.write() = HashMap::from([(
-            "portal.prod.acme.example.com".to_string(),
+            "portal.prod.local.sentin8.dev".to_string(),
             AppRow {
-                bff_hostname: "bff-portal.prod.acme.example.com".to_string(),
+                bff_hostname: "bff-portal.prod.local.sentin8.dev".to_string(),
                 org_id: sentin8::config::SYSTEM_ORG_ID,
                 env_id: sentin8::config::SYSTEM_ENV_ID,
                 app_id,
             },
         )]);
-        let m = f.resolve("bff-portal.prod.acme.example.com").unwrap();
+        let m = f.resolve("bff-portal.prod.local.sentin8.dev").unwrap();
         assert_eq!(m.service, "sentin8:bff");
         assert_eq!(m.application_id, Some(app_id));
     }
@@ -598,15 +695,15 @@ mod tests {
         let f = fixture();
         let app_id = Uuid::new_v4();
         *f.apps.write() = HashMap::from([(
-            "portal.prod.acme.example.com".to_string(),
+            "portal.prod.local.sentin8.dev".to_string(),
             AppRow {
-                bff_hostname: "bff-portal.prod.acme.example.com".to_string(),
+                bff_hostname: "bff-portal.prod.local.sentin8.dev".to_string(),
                 org_id: sentin8::config::SYSTEM_ORG_ID,
                 env_id: sentin8::config::SYSTEM_ENV_ID,
                 app_id,
             },
         )]);
-        let m = f.resolve("portal.prod.acme.example.com").unwrap();
+        let m = f.resolve("portal.prod.local.sentin8.dev").unwrap();
         assert_eq!(m.service, "sentin8:web");
         assert_eq!(m.application_id, Some(app_id));
     }
@@ -623,20 +720,20 @@ mod tests {
         let f = fixture();
         let app_id = Uuid::new_v4();
         *f.apps.write() = HashMap::from([(
-            "portal.prod.acme.example.com".to_string(),
+            "portal.prod.local.sentin8.dev".to_string(),
             AppRow {
-                bff_hostname: "bff.portal.prod.acme.example.com".to_string(),
+                bff_hostname: "bff.portal.prod.local.sentin8.dev".to_string(),
                 org_id: sentin8::config::SYSTEM_ORG_ID,
                 env_id: sentin8::config::SYSTEM_ENV_ID,
                 app_id,
             },
         )]);
 
-        let web = f.resolve("portal.prod.acme.example.com").unwrap();
+        let web = f.resolve("portal.prod.local.sentin8.dev").unwrap();
         assert_eq!(web.service, "sentin8:web");
         assert_eq!(web.application_id, Some(app_id));
 
-        let bff = f.resolve("bff.portal.prod.acme.example.com").unwrap();
+        let bff = f.resolve("bff.portal.prod.local.sentin8.dev").unwrap();
         assert_eq!(bff.service, "sentin8:bff");
         assert_eq!(bff.application_id, Some(app_id));
     }
@@ -646,7 +743,7 @@ mod tests {
         // Not in the subdomain map and not a known service type → an app
         // instance served by web.
         let f = fixture();
-        let m = f.resolve("portal.prod.acme.example.com").unwrap();
+        let m = f.resolve("portal.prod.local.sentin8.dev").unwrap();
         assert_eq!(m.service, "sentin8:web");
         assert_eq!(m.application_id, None);
     }
@@ -664,17 +761,17 @@ mod tests {
     #[test]
     fn app_slug_matching_a_service_label_is_ambiguous_locally() {
         // Pins the reason `resolve_for_routing` exists. An app installed
-        // under the slug `auth` lives at `auth.demo.acme.example.com`, and
+        // under the slug `auth` lives at `auth.demo.local.sentin8.dev`, and
         // the LOCAL rules read the first label as a SERVICE label:
         //
-        //     auth.demo.acme.example.com → sentin8:auth   (WRONG backend)
+        //     auth.demo.local.sentin8.dev → sentin8:auth   (WRONG backend)
         //
         // The local resolver has no way to tell the two apart - only the
         // owner API knows an instance claims the address. Routing on this
         // answer sent every request for the app to the platform auth service,
         // which 404s the app's page.
         let f = fixture();
-        let m = f.resolve("auth.demo.acme.example.com").unwrap();
+        let m = f.resolve("auth.demo.local.sentin8.dev").unwrap();
         assert_eq!(
             m.service, "sentin8:auth",
             "local rules must keep reading the first label as a service label"
@@ -693,9 +790,9 @@ mod tests {
         let org_id = Uuid::new_v4();
         let env_id = Uuid::new_v4();
         *f.apps.write() = HashMap::from([(
-            "auth.demo.acme.example.com".to_string(),
+            "auth.demo.local.sentin8.dev".to_string(),
             AppRow {
-                bff_hostname: "bff.auth.demo.acme.example.com".to_string(),
+                bff_hostname: "bff.auth.demo.local.sentin8.dev".to_string(),
                 org_id,
                 env_id,
                 app_id,
@@ -703,7 +800,7 @@ mod tests {
         )]);
 
         let m = f
-            .resolve_for_routing("auth.demo.acme.example.com")
+            .resolve_for_routing("auth.demo.local.sentin8.dev")
             .await
             .expect("an installed instance claims the hostname");
         assert_eq!(m.service, "sentin8:web", "the SPA serves the app");
@@ -713,7 +810,7 @@ mod tests {
 
         // The BFF form of the same instance still reaches the BFF.
         let bff = f
-            .resolve_for_routing("bff.auth.demo.acme.example.com")
+            .resolve_for_routing("bff.auth.demo.local.sentin8.dev")
             .await
             .expect("the BFF form of the same instance resolves");
         assert_eq!(bff.service, "sentin8:bff");
@@ -723,11 +820,11 @@ mod tests {
     #[test]
     fn app_instance_service_picks_the_bff_only_for_the_bff_form() {
         assert_eq!(
-            app_instance_service("portal.demo.acme.example.com"),
+            app_instance_service("portal.demo.local.sentin8.dev"),
             "sentin8:web"
         );
         assert_eq!(
-            app_instance_service("bff.portal.demo.acme.example.com"),
+            app_instance_service("bff.portal.demo.local.sentin8.dev"),
             "sentin8:bff"
         );
     }
@@ -743,9 +840,9 @@ mod tests {
         let f = fixture();
         let app_id = Uuid::new_v4();
         *f.apps.write() = HashMap::from([(
-            "portal.demo.acme.example.com".to_string(),
+            "portal.demo.local.sentin8.dev".to_string(),
             AppRow {
-                bff_hostname: "bff.portal.demo.acme.example.com".to_string(),
+                bff_hostname: "bff.portal.demo.local.sentin8.dev".to_string(),
                 org_id: sentin8::config::SYSTEM_ORG_ID,
                 env_id: sentin8::config::SYSTEM_ENV_ID,
                 app_id,
@@ -755,9 +852,100 @@ mod tests {
         assert!(!f
             .apps
             .read()
-            .contains_key("bff.portal.demo.acme.example.com"));
-        let bff = f.resolve("bff.portal.demo.acme.example.com").unwrap();
+            .contains_key("bff.portal.demo.local.sentin8.dev"));
+        let bff = f.resolve("bff.portal.demo.local.sentin8.dev").unwrap();
         assert_eq!(bff.service, "sentin8:bff");
         assert_eq!(bff.application_id, Some(app_id));
+    }
+
+    /// PXYSUFFIX-1 (DESIGN §8 invariant 8): the tenant-shape path serves one
+    /// domain per fleet. A hostname outside the configured root must be
+    /// refused BEFORE the suffix split - otherwise the
+    /// `{service}.{env}.{org_domain}` fallback absorbs any foreign suffix,
+    /// and a stale SNI from an earlier campaign keeps being served.
+    #[test]
+    fn foreign_suffix_is_refused() {
+        let f = fixture();
+        // The live incident: fleet on local.sentin8.dev, a stale campaign
+        // SNI carrying an old root's tail.
+        assert!(
+            f.resolve("auth.ops.sys.oidf.sentin8.dev").is_none(),
+            "a hostname outside the configured root must not resolve"
+        );
+        assert!(
+            f.resolve("ledger.prod.acme.example.com").is_none(),
+            "an arbitrary foreign suffix must not resolve"
+        );
+        assert!(
+            f.resolve("auth.demo.acme.example.com").is_none(),
+            "an app-looking foreign hostname must not resolve"
+        );
+    }
+
+    /// The configured root still resolves through the tenant shape, and the
+    /// platform plane is unchanged (static, exact `{label}.ops.sys.{domain}`).
+    #[test]
+    fn configured_root_and_platform_plane_still_resolve() {
+        let f = fixture();
+        let tenant = f
+            .resolve("ledger.prod.local.sentin8.dev")
+            .expect("the configured root resolves");
+        assert_eq!(tenant.service, "bank8:ledger");
+
+        let platform = f
+            .resolve("auth.ops.sys.local.sentin8.dev")
+            .expect("the platform plane resolves statically");
+        assert_eq!(platform.service, "sentin8:auth");
+        assert_eq!(platform.org_id, sentin8::config::SYSTEM_ORG_ID);
+        assert_eq!(platform.env_id, sentin8::config::SYSTEM_ENV_ID);
+    }
+
+    /// Built-in local forms stay eligible (the dev/loopback posture).
+    #[test]
+    fn builtin_local_forms_still_resolve() {
+        let f = fixture();
+        assert!(
+            f.resolve("auth.demo.local").is_some(),
+            "a .local hostname is a built-in local form"
+        );
+    }
+
+    /// SNIGATE-1: the SNI is client-controlled, so a foreign name must not
+    /// reach the Sys owner API on every connection. `resolve_for_routing`
+    /// refuses a foreign name it has already seen miss without re-asking;
+    /// the negative cache is bounded and ages out.
+    #[tokio::test]
+    async fn foreign_sni_miss_is_negatively_cached() {
+        let f = fixture();
+        // No CA is configured in the test env, so the owner-API call fails
+        // immediately (fail-soft) and the name is recorded as a miss.
+        assert!(f.resolve_for_routing("ramamo.com").await.is_none());
+        assert!(
+            f.negative_recent("ramamo.com"),
+            "the miss must be recorded so a repeat does not re-hit Sys"
+        );
+        // A second call takes the short-circuit and stays None.
+        assert!(f.resolve_for_routing("ramamo.com").await.is_none());
+        // An in-fleet name still resolves from the local rules even when the
+        // owner API is unreachable (its miss is cached, the local suffix
+        // shape answers).
+        assert!(f
+            .resolve_for_routing("ledger.prod.local.sentin8.dev")
+            .await
+            .is_some());
+    }
+
+    /// The negative cache stays bounded: inserting past the cap cannot grow
+    /// the map without limit (the SNI key space is client-controlled).
+    #[test]
+    fn negative_cache_is_bounded() {
+        let f = fixture();
+        for i in 0..(NEGATIVE_CAP + 50) {
+            f.note_negative(&format!("name-{i}.example.com"));
+        }
+        assert!(
+            f.negative.read().len() <= NEGATIVE_CAP,
+            "the negative cache must never exceed its cap"
+        );
     }
 }

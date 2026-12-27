@@ -20,9 +20,9 @@ use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
 
 use crate::backend_registry::SharedServiceBackendRegistry;
 use crate::config::BackendTlsMode;
+use crate::domain_resolver::DomainResolver;
 use crate::header_injector;
 use crate::l7_metrics::L7Metrics;
-use crate::mapping_cache::MappingCache;
 use crate::policy_engine::{PolicyEngine, PolicyOutcome};
 use crate::tls_acceptor::ProxyTlsAcceptor;
 use crate::upstream_idle_pool::{self, UpstreamPool};
@@ -91,8 +91,12 @@ impl Drop for L7ConnectionGuard {
 pub struct L7State {
     /// The tls acceptor.
     pub tls_acceptor: ProxyTlsAcceptor,
-    /// The mapping cache.
-    pub mapping_cache: MappingCache,
+    /// Hostname -> mapping resolver (platform plane static, app instances
+    /// via the Sys owner API, fleet-domain tenant shape). The mapping cache
+    /// is always empty, so this is the L7 lookup - and the ownership gate:
+    /// a SNI with no mapping never reaches the TLS acceptor (DESIGN §8
+    /// invariant 9).
+    pub resolver: Arc<DomainResolver>,
     /// The backends.
     pub backends: SharedServiceBackendRegistry,
     /// The policy engine.
@@ -139,11 +143,54 @@ pub async fn handle_l7_connection(
     // cannot leak.
     let _conn_guard = state.connection_gauge.enter();
 
+    // 0b. SNI ownership gate (SNIGATE-1, DESIGN §8 invariant 9). The SNI is
+    //     client-controlled and is what the TLS acceptor keys the cert
+    //     lookup on, so an unknown name must be refused BEFORE the acceptor
+    //     runs: otherwise every external SNI reaching the public :443 could
+    //     drive an on-demand Acme order. The peek is non-destructive
+    //     (`TcpStream::peek`), so the acceptor still reads the full
+    //     ClientHello afterwards.
+    let sni_hostname = match crate::sni::peek_sni(&client_stream).await {
+        Ok(Some(sni)) => sni.to_ascii_lowercase(),
+        Ok(None) => {
+            tracing::info!(
+                %client_addr,
+                "proxy L7: refusing connection without SNI"
+            );
+            state.metrics.record_handshake_error();
+            return;
+        }
+        Err(e) => {
+            tracing::info!(
+                %client_addr,
+                error = %e,
+                "proxy L7: refusing connection - ClientHello unreadable"
+            );
+            state.metrics.record_handshake_error();
+            return;
+        }
+    };
+    // A name the fleet does not own has no mapping - refused with no
+    // handshake and no Acme round trip. `resolve_for_routing` is cached
+    // behind the resolver, so the steady-state cost is a cache read.
+    let sni_mapping = match state.resolver.resolve_for_routing(&sni_hostname).await {
+        Some(m) => Arc::new(m),
+        None => {
+            tracing::info!(
+                %client_addr,
+                sni = %sni_hostname,
+                "proxy L7: refusing unknown SNI - hostname is not a fleet hostname"
+            );
+            state.metrics.record_handshake_error();
+            return;
+        }
+    };
+
     // 1. TLS handshake - terminate the client's TLS.
     let mut tls_stream = match state.tls_acceptor.accept(client_stream).await {
         Ok(s) => s,
         Err(e) => {
-            tracing::debug!(
+            tracing::info!(
                 %client_addr,
                 error = %e,
                 "proxy L7: TLS handshake failed - closing connection"
@@ -178,7 +225,11 @@ pub async fn handle_l7_connection(
         }
     };
 
-    // 4. Look up the Host header in the mapping cache.
+    // 4. Read the Host header. The session's mapping is the one resolved
+    //    from the SNI before the handshake (§8 invariant 9): the Host must
+    //    name that same host, so a valid certificate for one fleet name
+    //    cannot be used to claim another host's mapping, and policy /
+    //    header injection can never see a host the gate did not approve.
     let host = header_injector::extract_host(&parsed.headers);
     if host.is_empty() {
         let _ = write_http_error(
@@ -187,6 +238,22 @@ pub async fn handle_l7_connection(
             "missing Host header",
         )
         .await;
+        return;
+    }
+    if !host.eq_ignore_ascii_case(&sni_hostname) {
+        tracing::info!(
+            %client_addr,
+            sni = %sni_hostname,
+            host = %host,
+            "proxy L7: Host does not match SNI - returning 421"
+        );
+        let _ = write_http_error(
+            &mut tls_stream,
+            StatusCode::MISDIRECTED_REQUEST,
+            "Host does not match SNI",
+        )
+        .await;
+        state.metrics.record_status(421, &host);
         return;
     }
 
@@ -205,20 +272,7 @@ pub async fn handle_l7_connection(
             "proxy L7: ACME challenge passthrough - bypassing policy engine"
         );
 
-        // Look up the mapping for this host (needed to find the backend).
-        let mapping = match state.mapping_cache.get(&host) {
-            Some(m) => m,
-            None => {
-                let _ = write_http_error(
-                    &mut tls_stream,
-                    StatusCode::MISDIRECTED_REQUEST,
-                    "no mapping for host",
-                )
-                .await;
-                state.metrics.record_status(421, &host);
-                return;
-            }
-        };
+        let mapping = sni_mapping.clone();
 
         // Resolve the backend address (same logic as normal path, but
         // no header injection, no policy checks).
@@ -297,25 +351,8 @@ pub async fn handle_l7_connection(
         return;
     }
 
-    // 5. Look up the mapping for non-ACME requests.
-    let mapping = match state.mapping_cache.get(&host) {
-        Some(m) => m,
-        None => {
-            tracing::debug!(
-                %client_addr,
-                host = %host,
-                "proxy L7: no mapping for host - returning 421"
-            );
-            let _ = write_http_error(
-                &mut tls_stream,
-                StatusCode::MISDIRECTED_REQUEST,
-                "no mapping for host",
-            )
-            .await;
-            state.metrics.record_status(421, &host);
-            return;
-        }
-    };
+    // 5. The mapping is the one approved by the SNI gate (§8 invariant 9).
+    let mapping = sni_mapping.clone();
 
     // 5. Run the policy engine.
     let outcome = state.policy_engine.evaluate(

@@ -262,7 +262,7 @@ pub async fn serve(config: ProxConfig) -> anyhow::Result<()> {
         Some(
             build_l7_state(
                 &config,
-                &mapping_cache,
+                &domain_resolver,
                 &backends,
                 connection_gauge.clone(),
                 upstream_pool.clone(),
@@ -350,7 +350,7 @@ pub async fn serve(config: ProxConfig) -> anyhow::Result<()> {
 /// once Acme is healthy.
 async fn build_l7_state(
     config: &ProxConfig,
-    mapping_cache: &mapping_cache::MappingCache,
+    resolver: &DomainResolver,
     backends: &backend_registry::SharedServiceBackendRegistry,
     connection_gauge: std::sync::Arc<crate::tls_proxy::L7ConnectionGauge>,
     upstream_pool: crate::upstream_idle_pool::UpstreamPool,
@@ -419,7 +419,7 @@ async fn build_l7_state(
 
     Arc::new(L7State {
         tls_acceptor,
-        mapping_cache: mapping_cache.clone(),
+        resolver: Arc::new(resolver.clone()),
         backends: backends.clone(),
         policy_engine,
         connect_timeout: Duration::from_millis(config.connect_timeout_ms),

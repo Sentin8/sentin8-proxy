@@ -64,6 +64,11 @@ graph TD
 - **L7 path** - management-plane routes (health, stats) terminate at
   the proxy itself; the route-path policy engine (Shield-evaluated)
   can block requests before handlers.
+- **SNI ownership gate** - before the L7 handshake the SNI is resolved to
+  a mapping and an unknown name is refused with no TLS termination and no
+  certificate lookup, so an arbitrary external SNI can never drive an Acme
+  order. The mapping is fixed by the SNI; a `Host` header that does not
+  match it is refused with 421.
 - **Bootstrap certificate** - the proxy self-issues a short-lived
   certificate for its own hostname at boot (chicken-and-egg breaker,
   same as every service).
@@ -82,13 +87,14 @@ graph TD
 - **`BackendRegistry`** - the Valkey-backed map of service →
   instances (ip:port, status); only `Active` instances receive
   traffic; round-robin selection per service.
-- **`DomainResolver`** - resolves hostname → backend using the
-  membus-first chain; caches in `mapping_cache` with invalidation on
-  domain-changed notifications. Its `sys.*` reads
-  (`organizations`, `environments`, `app_instances`,
-  `vertical_services`) are declared `SELECT` grants in
-  `registration.rs` (`cross_schema_grants`) - the subdomain map rides
-  `sys.vertical_services`, the deduction rows ride the lifecycle tables.
+- **`DomainResolver`** - resolves hostname → backend: the platform plane
+  statically (`{label}.ops.sys.{domain}`), an installed app instance from
+  its cache or the Sys owner API `GET /v1/resolve/hostname`, and a tenant
+  hostname by the `{service}.{env}.{org_domain}` shape - only inside the
+  configured `SENTIN8_DOMAIN` root (`is_fleet_hostname`). The subdomain
+  map rides `sys.vertical_services`, the one declared `SELECT` grant in
+  `registration.rs` (`cross_schema_grants`); the owner API answers for
+  everything else.
 - **`Sni`** - ClientHello parser extracting the SNI extension without
   full TLS termination.
 - **`HeaderInjector`** - injects `X-Sentin8-Env-Id` / `X-Sentin8-App-Id`
