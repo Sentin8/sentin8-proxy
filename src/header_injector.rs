@@ -31,6 +31,10 @@ const SENTIN8_HEADERS: &[&str] = &[
     "x-sentin8-client-cert-thumbprint",
     "x-sentin8-client-cert-issuer",
     "x-sentin8-client-cert-chain",
+    // (design §3.7): the client address is the TLS layer's own
+    // value - a client-supplied copy is stripped here and at the backend.
+    "x-sentin8-client-ip",
+    "x-sentin8-forwarded-client-ip",
 ];
 
 /// Strip all client-supplied `X-Sentin8-*` headers and inject the resolved

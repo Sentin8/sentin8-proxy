@@ -376,6 +376,19 @@ pub async fn handle_l7_connection(
     // 6. Inject X-Sentin8-* tenant context headers.
     let mut injected_headers =
         header_injector::inject_tenant_headers(&parsed.headers, &mapping, &host);
+    // (design §3.7 rule 2): the client address for the L7 bridge.
+    // The backend honours this header only when this proxy's certificate is
+    // the ingress bridge identity, so a client cannot forge it. Client
+    // copies are stripped by the injector.
+    if let Ok(value) =
+        axum::http::HeaderValue::from_str(&client_addr.ip().to_string())
+    {
+        if let Ok(name) = axum::http::HeaderName::from_bytes(
+            sentin8::tls::proxy_protocol::HEADER_FORWARDED_ADDRESS.as_bytes(),
+        ) {
+            injected_headers.insert(name, value);
+        }
+    }
     // forward the mTLS client certificate (base64 DER) so the
     // backend's mTLS consumer can verify it - never a client-supplied value
     // (stripped by the injector), always the certificate this connection

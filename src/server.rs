@@ -24,7 +24,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::routing::{get, post};
-use tower_http::cors::CorsLayer;
 
 use crate::backend_registry;
 use crate::config::ProxConfig;
@@ -209,7 +208,8 @@ pub async fn serve(config: ProxConfig) -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn(
             sentin8::middleware::correlation_id,
         ))
-        .layer(CorsLayer::very_permissive())
+        // no CORS layer - the management API is bearer-gated and has
+        // no browser caller.
         .with_state(state);
 
     let mgmt_listener = tokio::net::TcpListener::bind(&mgmt_addr).await?;
@@ -535,8 +535,21 @@ async fn handle_l4_passthrough(
         };
     let _tcp_rtt = connect_start.elapsed();
 
-    // 5. Pipe raw bytes bidirectionally.
-    crate::pipe::pipe_bidirectional(client_stream, backend_stream).await;
+    // 5. Prepend the PROXY protocol v2 header (design §3.7 rule 1) so the
+    //    backend's TLS acceptor learns the real client address. The backend
+    //    honours the header only when this proxy's address is a registered
+    //    proxy instance.
+    let backend_sock = backend_stream
+        .peer_addr()
+        .ok()
+        .unwrap_or(client_addr);
+    crate::pipe::pipe_bidirectional_with_proxy_v2(
+        client_stream,
+        backend_stream,
+        client_addr,
+        backend_sock,
+    )
+    .await;
 }
 
 /// Serve ONE plain-HTTP request on the :80 challenge listener
