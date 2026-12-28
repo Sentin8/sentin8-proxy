@@ -294,7 +294,7 @@ flowchart LR
   drain polls this gauge (captain README §7): the drain ends when the gauge hits 0
   or the 30s cap hits. L4 passthrough connections are opaque TLS pipes
   and carry no gauge.
-- **Listener bind privilege (PORTBIND-1)**: the process runs as the
+- **Listener bind privilege**: the process runs as the
   unprivileged `sentin8` user yet holds `:443` and the optional `:80`
   challenge listener. The capability is granted to the fleet unit, not
   to this binary: `sentin8-captain.service` carries

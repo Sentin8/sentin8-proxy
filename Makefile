@@ -7,7 +7,7 @@
 #
 # Self-contained dev controls for THIS service. Sources the root .env for
 # fleet env, guarantees the dev infra, and uses an ABSOLUTE
-# (BINPATH-1) binary paths are enrollment-recorded (captain:binary:{type}).
+# binary paths are enrollment-recorded (captain:binary:{type}).
 SHELL := /bin/bash
 CARGO ?= cargo
 
@@ -61,7 +61,7 @@ if [ -f "$(GROUP)/catalog.json" ]; then \
 	export SENTIN8_CAPTAIN_CATALOG_PATHS="$${SENTIN8_CAPTAIN_CATALOG_PATHS:+$$SENTIN8_CAPTAIN_CATALOG_PATHS,}$(GROUP)/catalog.json"; \
 fi
 endef
-# Run-dir pinning (RS §4.5.1-2, PATHCONV-1): one runtime dir for the whole
+# Run-dir pinning (RS §4.5.1-2): one runtime dir for the whole
 # tree so a captain started in one repo and a CLI run in another resolve the
 # SAME control socket. ${XDG_RUNTIME_DIR}/sentin8 when the session provides
 # it, else {tree}/tmp/sentin8; logs go to the gitignored {tree}/logs.
@@ -71,7 +71,7 @@ export SENTIN8_RUN_DIR="$(if $(XDG_RUNTIME_DIR),$(XDG_RUNTIME_DIR)/sentin8,$(TRE
 export SENTIN8_LOG_DIR="$(TREE_ROOT)/logs"; \
 export SENTIN8_CAPTAIN_SOCK="$(SENTIN8_RUN_DIR)/captain.sock"
 endef
-# Ingress bind precondition (PORTBIND-1, packaging DESIGN §4.1). This
+# Ingress bind precondition (packaging DESIGN §4.1). This
 # service is the one low-port listener: :443, plus the ACME :80 listener
 # when SENTIN8_PROXY_HTTP_PORT is set. Linux refuses ports below
 # `net.ipv4.ip_unprivileged_port_start` (kernel default 1024) with EACCES,

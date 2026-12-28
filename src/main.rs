@@ -61,8 +61,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Install the Graviola PQ crypto provider before any reqwest HTTPS call
     // (policy admin/verify clients, TLS sync - reqwest panics "No provider
-    // set" otherwise; COLD-START-1).
-    // Platform PQ provider (PQCLIENT-1): PQ verification + ML-DSA key
+    // set" otherwise.
+    // Platform PQ provider PQ verification + ML-DSA key
     // loading - the proxy presents the platform's exclusive-family
     // material on every listener and outbound call.
     sentin8::tls::crypto::install_platform_provider();
