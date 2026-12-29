@@ -87,7 +87,9 @@ fn static_platform_mapping(hostname: &str) -> Option<DomainMapping> {
 
 /// Resolve a platform subdomain label to its full service identity.
 /// Order: `SENTIN8_TLS_PLATFORM_LABELS` (comma-separated `label:service`
-/// pairs) → the built-in core-platform table (label == the platform leaf).
+/// pairs) → the built-in CLOSED core-platform table (label == the platform
+/// leaf, the shared `sentin8-config` source of truth so the proxy and the
+/// TLS resolver never drift).
 fn platform_service_for_label(label: &str) -> Option<String> {
     if label.is_empty() {
         return None;
@@ -102,30 +104,7 @@ fn platform_service_for_label(label: &str) -> Option<String> {
         }
     }
     // Built-in core-platform fallback: label == the service leaf name.
-    const PLATFORM_LEAVES: &[(&str, &str)] = &[
-        ("acme", "sentin8:acme"),
-        ("auth", "sentin8:auth"),
-        ("proxy", "sentin8:proxy"),
-        ("bus", "sentin8:bus"),
-        ("db", "sentin8:db"),
-        ("storage", "sentin8:storage"),
-        ("post", "sentin8:post"),
-        ("stat", "sentin8:stat"),
-        ("secrets", "sentin8:secrets"),
-        ("sign", "sentin8:sign"),
-        ("func", "sentin8:func"),
-        ("cron", "sentin8:cron"),
-        ("flow", "sentin8:flow"),
-        ("ai", "sentin8:ai"),
-        ("sys", "sentin8:sys"),
-        ("app", "sentin8:app"),
-        ("bff", "sentin8:bff"),
-        ("web", "sentin8:web"),
-    ];
-    PLATFORM_LEAVES
-        .iter()
-        .find(|(l, _)| *l == label)
-        .map(|(_, s)| s.to_string())
+    sentin8::config::core_platform_service_for_label(label)
 }
 
 /// In-memory cache of app instances and known service types.
