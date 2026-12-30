@@ -32,9 +32,13 @@ impl ProxyTlsAcceptor {
     /// The cert resolver must be shared with the `sentin8-tls` sync task
     /// so certificates are kept up-to-date via LISTEN/NOTIFY.
     pub fn new(cert_resolver: Arc<WildcardCertResolver>) -> Result<Self, String> {
-        let provider = sentin8::tls::crypto::sentin8_pq_provider();
+        // The browser edge plane defaults to `hybrid` key exchange (DESIGN
+        // §4.1d: internal plane `exclusive`, edge plane `hybrid`).
+        let provider =
+            sentin8::tls::crypto::sentin8_pq_provider_for(sentin8::tls::crypto::TlsPlane::Edge);
 
-        let versions = sentin8::tls::crypto::sentin8_tls_versions();
+        let versions =
+            sentin8::tls::crypto::sentin8_tls_versions_for(sentin8::tls::crypto::TlsPlane::Edge);
         let server_config =
             rustls::server::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
                 .with_protocol_versions(&versions)
@@ -117,8 +121,10 @@ impl ProxyTlsAcceptor {
             }
         }
 
-        let provider = sentin8::tls::crypto::sentin8_pq_provider();
-        let versions = sentin8::tls::crypto::sentin8_tls_versions();
+        let provider =
+            sentin8::tls::crypto::sentin8_pq_provider_for(sentin8::tls::crypto::TlsPlane::Edge);
+        let versions =
+            sentin8::tls::crypto::sentin8_tls_versions_for(sentin8::tls::crypto::TlsPlane::Edge);
         let server_config =
             rustls::server::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
                 .with_protocol_versions(&versions)
