@@ -166,13 +166,11 @@ fn looks_like_app_bff(hostname: &str) -> bool {
 
 /// The backend for a hostname the owner API reports as an APP INSTANCE.
 ///
-/// The identity (`app_id`, `org_id`, `env_id`) comes from Sys, but the
-/// routing decision is made here: the `bff.` form of an instance hostname
-/// reaches the BFF, every other form is the SPA served by `sentin8:web`.
-///
-/// This is deliberately NOT `resolved.service`: Sys classifies every
-/// app-instance hostname as `sentin8:web` (including the `bff.` form),
-/// so adopting its `service` would send BFF traffic to the SPA.
+/// The `bff.` form of an instance hostname reaches the BFF, every other
+/// form is the SPA served by `sentin8:web`. The owner API answers the same
+/// service (`sentin8:bff` / `sentin8:web`), so this helper and the owner
+/// answer agree by contract; the local cache path keeps the rule in one
+/// place for a hit that never reaches Sys.
 fn app_instance_service(hostname: &str) -> &'static str {
     if looks_like_app_bff(hostname) {
         "sentin8:bff"
